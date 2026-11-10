@@ -1,10 +1,11 @@
 // verta-magpie-auth — Vetra / NextOra
 // provider plugin for magpie.
 //
-// Supports native model API keys and ADFS sign-in through Edge/Chrome (CDP).
-// API keys use NextOra's OpenAI-compatible gateway. Browser sessions renew in
-// the persisted profile and bridge OpenAI Chat Completions and Anthropic
-// Messages (including local tools) onto Vetra's LangGraph runs/stream endpoint.
+// Signs in through ADFS in Edge/Chrome (CDP) with a persisted profile and
+// bridges OpenAI Chat Completions and Anthropic Messages (including local
+// tools) onto Vetra's LangGraph runs/stream endpoint. The browser that
+// completed a sign-in stays alive headless, so its ADFS session can mint the
+// next token without asking for a password again.
 
 import { spawn } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
@@ -16,30 +17,24 @@ import { dirname, join } from "node:path"
 const ID = "vetra"
 const NAME = "Vetra (NextOra)"
 const DEFAULT_BASE = (process.env.VETRA_BASE || "https://nextora.lenovo.com/consumer/softwarews").replace(/\/+$/, "")
-const DEFAULT_API_BASE = (process.env.VETRA_API_BASE || "https://ai-api-nextora.lenovo.com/v1").replace(/\/+$/, "")
 const DEFAULT_MODEL = process.env.DEFAULT_MODEL || "gpt-5.5"
-const DEFAULT_EFFORT = process.env.REASONING_EFFORT || "max"
+// The website sends medium for pro mode; its menu offers minimal through high.
+const DEFAULT_EFFORT = process.env.REASONING_EFFORT || "medium"
+const EFFORTS = ["minimal", "low", "medium", "high"]
 const TOKEN_KEY = process.env.TOKEN_KEY || "adfs_token"
+const CATALOG_TTL = 5 * 60_000
 const THREADS = (process.env.VETRA_THREADS ?? "1") !== "0"
 const THREAD_TTL = Number(process.env.VETRA_THREAD_TTL || 6 * 3600_000)
 const THREAD_KEEP = 64
 
+// Fallback catalog keyed by the model name the upstream run context expects.
+// The website's /api/models decides which of them exist and which efforts they
+// accept; limits follow the deployed models.
 const MODELS = {
-  "gpt-5.5": { name: "GPT-5.5 (Vetra)", context: 1_050_000, output: 128_000, efforts: ["low", "medium", "high", "max"] },
-  "gpt-5.4": { name: "GPT-5.4 (Vetra)", context: 1_050_000, output: 128_000, efforts: ["low", "medium", "high", "max"] },
-  "gpt-5.4-mini": { name: "GPT-5.4 Mini (Vetra)", context: 400_000, output: 64_000, efforts: ["low", "medium", "high", "max"] },
-  "gpt-5-mini": { name: "GPT-5 Mini (Vetra)", context: 400_000, output: 64_000, efforts: ["low", "medium", "high", "max"] },
-}
-
-const API_MODELS = {
-  "gpt-5": { name: "GPT-5 (Vetra)", context: 400_000, output: 128_000, efforts: ["minimal", "low", "medium", "high"] },
-  "gpt-5.4": { ...MODELS["gpt-5.4"], efforts: ["none", "low", "medium", "high", "xhigh"] },
-  "gpt-5.5": { ...MODELS["gpt-5.5"], efforts: ["none", "low", "medium", "high", "xhigh"] },
-  // The gateway's Azure deployments reject max, including the GPT-5.6 models.
-  ...Object.fromEntries(["sol", "terra", "luna"].map(tier => ["gpt-5.6-" + tier, {
-    name: "GPT-5.6 " + tier[0].toUpperCase() + tier.slice(1) + " (Vetra)",
-    context: 1_050_000, output: 128_000, efforts: ["none", "low", "medium", "high", "xhigh"],
-  }])),
+  "gpt-5.4": { name: "gpt-5.4", context: 1_050_000, output: 128_000, thinking: true, efforts: [] },
+  "gpt-5.5": { name: "gpt-5.5", context: 1_050_000, output: 128_000, thinking: true, efforts: [] },
+  "gpt-5.4-mini": { name: "gpt-5.4-mini", context: 400_000, output: 64_000, thinking: true, efforts: [] },
+  "gpt-5-mini": { name: "gpt-5-mini", context: 400_000, output: 64_000, thinking: true, efforts: [] },
 }
 
 const SYSTEM_ROLES = new Set(["system", "developer"])
@@ -235,15 +230,16 @@ function createReplyFilter() {
 // the next call finds through its port marker.
 
 function modelEntry(id, m, api = DEFAULT_BASE + "/v1", runtime = false) {
-  const efforts = Array.isArray(m?.efforts) ? m.efforts : ["low", "medium", "high", "max"]
+  const efforts = Array.isArray(m?.efforts) ? m.efforts : []
   const variants = Object.fromEntries(efforts.map((e) => [e, { reasoningEffort: e }]))
-  const limit = { context: m?.context ?? API_MODELS[id]?.context ?? 400_000, output: m?.output ?? 128_000 }
+  const limit = { context: m?.context ?? 400_000, output: m?.output ?? 128_000 }
+  const reasoning = m?.thinking !== false
   const baseEntry = {
     id,
     name: m?.name ?? id,
     attachment: false,
     tool_call: true,
-    reasoning: true,
+    reasoning,
     variants,
     api: { id, url: api, npm: "@ai-sdk/openai-compatible" },
     provider: { npm: "@ai-sdk/openai-compatible" },
@@ -260,7 +256,7 @@ function modelEntry(id, m, api = DEFAULT_BASE + "/v1", runtime = false) {
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
     capabilities: {
       temperature: true,
-      reasoning: true,
+      reasoning,
       attachment: false,
       toolcall: true,
       input: { text: true, image: false, audio: false, video: false, pdf: false },
@@ -271,18 +267,35 @@ function modelEntry(id, m, api = DEFAULT_BASE + "/v1", runtime = false) {
   }
 }
 
-function resolveModel(requested, defaultModel = DEFAULT_MODEL) {
+// resolveModel maps whatever a client asks for onto a model the account really
+// has. The catalog wins; the built-in table only covers unknown names such as
+// another vendor's model.
+function resolveModel(requested, defaultModel = DEFAULT_MODEL, available = []) {
+  const ids = [...new Set([
+    ...available.map((m) => (typeof m === "string" ? m : m?.id)).filter(Boolean),
+    ...Object.keys(MODELS),
+  ])]
   if (!requested) return defaultModel
   const raw = String(requested).trim().replace(/^vetra\//i, "")
   const lower = raw.toLowerCase()
-  for (const model of Object.keys(MODELS)) {
-    if (model.toLowerCase() === lower) return model
-  }
-  if (/5\.4.*mini/.test(lower)) return "gpt-5.4-mini"
-  if (/mini|haiku|small|fast/.test(lower)) return "gpt-5-mini"
-  if (/5\.4/.test(lower)) return "gpt-5.4"
-  if (/5\.5|opus|sonnet|pro|large/.test(lower)) return "gpt-5.5"
+  const exact = ids.find((id) => id.toLowerCase() === lower)
+  if (exact) return exact
+  const pick = (pattern) => ids.find((id) => pattern.test(id.toLowerCase()))
+  if (/5\.4.*mini/.test(lower)) return pick(/5\.4-mini/) ?? "gpt-5.4-mini"
+  if (/mini|haiku|small|fast/.test(lower)) return pick(/mini/) ?? "gpt-5-mini"
+  if (/5\.4/.test(lower)) return pick(/^gpt-5\.4$/) ?? "gpt-5.4"
+  if (/5\.5|opus|sonnet|pro|large/.test(lower)) return pick(/^gpt-5\.5$/) ?? "gpt-5.5"
   return defaultModel
+}
+
+// effortOf keeps the upstream's own reasoning scale: the website offers
+// minimal, low, medium and high, so aliases from other clients are folded in.
+function effortOf(requested, fallback = DEFAULT_EFFORT) {
+  const effort = String(requested ?? "").trim().toLowerCase()
+  if (EFFORTS.includes(effort)) return effort
+  if (effort === "xhigh" || effort === "max") return "high"
+  if (effort === "none" || effort === "disabled") return "minimal"
+  return EFFORTS.includes(fallback) ? fallback : "medium"
 }
 
 // ---- credentials & JWT ---------------------------------------------------
@@ -320,82 +333,74 @@ function renewalScope(base) {
 }
 
 function resolveCredentials(auth, base = DEFAULT_BASE) {
-  const candidate = String(auth?.access || auth?.key || "").trim()
+  // Only a web sign-in carries a session token. An api-key entry left over
+  // from an older install has nothing this provider can use.
+  const candidate = String(auth?.access ?? "").trim() || (auth?.type === "api" ? "" : String(auth?.key ?? "").trim())
   const cached = renewedCredentials.get(renewalScope(base))
   if (cached?.previousTokens.has(candidate) && !parseToken(cached.creds.token).expired) return cached.creds
   if (candidate) return parseToken(candidate)
   return { token: "", itcode: "", claims: {}, exp: 0, expired: true }
 }
 
-// ---- native model API ----------------------------------------------------
+// ---- website model catalog -----------------------------------------------
 
-function apiKeyOf(auth) {
-  const key = String(auth?.key ?? "").trim().replace(/^Bearer\s+/i, "")
-  if (!key) throw new Error("未配置 Vetra api-key，请先选择 api-key登录")
-  return key
+const catalogs = new Map()
+
+function catalogSpec(id, item) {
+  const upstream = String(item?.model ?? "").trim()
+  const known = MODELS[id] ?? MODELS[upstream.replace(/-dev$/i, "")]
+  const label = String(item?.display_name ?? "").trim()
+  return {
+    id,
+    name: label || known?.name || id,
+    model: upstream,
+    thinking: item?.supports_thinking !== false,
+    // The website only shows a reasoning menu for models that accept it.
+    efforts: item?.supports_reasoning_effort === true ? [...EFFORTS] : [],
+    context: known?.context ?? 400_000,
+    output: known?.output ?? 128_000,
+  }
 }
 
-function apiModels(base, key) {
-  return fetch(base + "/models", {
-    headers: { authorization: "Bearer " + key, accept: "application/json" },
+// /api/models is public and returns the models this deployment actually offers:
+// name (the run context's model_name), model (the upstream id), display_name,
+// supports_thinking and supports_reasoning_effort.
+async function fetchCatalog(base) {
+  const response = await fetch(base + "/api/models", {
+    headers: { accept: "application/json", "x-language": "zh" },
     signal: AbortSignal.timeout(10_000),
     redirect: "error",
   })
+  if (!response.ok) throw new Error(`Vetra 模型列表请求失败 (HTTP ${response.status})`)
+  const body = await response.json().catch(() => null)
+  const list = Array.isArray(body) ? body : body?.models ?? body?.data
+  if (!Array.isArray(list)) return []
+  const models = []
+  for (const item of list) {
+    const id = String(item?.name ?? item?.id ?? "").trim()
+    if (!id) continue
+    models.push(catalogSpec(id, item))
+  }
+  return models
 }
 
-function apiChatPayload(payload) {
-  if (!/^gpt-5(?:[.-]|$)/i.test(payload.model ?? "")) return payload
-  const body = { ...payload }
-  if (body.max_tokens !== undefined) {
-    body.max_completion_tokens ??= body.max_tokens
-    delete body.max_tokens
+// catalogOf is the shared model list. A failed refresh keeps the last good
+// catalog instead of replacing a working list with nothing.
+async function catalogOf(base = DEFAULT_BASE, { refresh = false } = {}) {
+  const cached = catalogs.get(base)
+  if (!refresh && cached && Date.now() - cached.at < CATALOG_TTL) return cached.models
+  try {
+    const models = await fetchCatalog(base)
+    if (!models.length) return cached?.models ?? []
+    catalogs.set(base, { at: Date.now(), models })
+    return models
+  } catch {
+    return cached?.models ?? []
   }
-  if (body.reasoning_effort === "max") {
-    body.reasoning_effort = body.model === "gpt-5" ? "high" : "xhigh"
-  }
-  if (body.reasoning_effort !== undefined) {
-    // LiteLLM's Azure catalog does not recognize these GPT-5 deployments.
-    // Explicitly allow the native reasoning parameter through the gateway.
-    body.allowed_openai_params = [...new Set([...(body.allowed_openai_params ?? []), "reasoning_effort"])]
-  }
-  return body
 }
 
-async function apiKeyLoader(getAuth, base) {
-  const key = apiKeyOf(await getAuth())
-  return {
-    baseURL: base,
-    apiKey: key,
-    async fetch(input, init = {}) {
-      const request = new Request(input, init)
-      const headers = new Headers(request.headers)
-      try {
-        headers.set("authorization", "Bearer " + apiKeyOf(await getAuth()))
-      } catch (error) {
-        return jsonResponse(401, { error: { type: "authentication_error", message: error.message } }, "expired")
-      }
-      let outgoing = new Request(request, { headers, redirect: "error" })
-      if (request.method === "POST" && /\/chat\/completions$/.test(new URL(request.url).pathname)) {
-        let payload
-        try { payload = await outgoing.json() } catch {
-          return jsonResponse(400, { error: { type: "invalid_request_error", message: "Request body must be valid JSON" } })
-        }
-        if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-          return jsonResponse(400, { error: { type: "invalid_request_error", message: "Request body must be a JSON object" } })
-        }
-        headers.set("content-type", "application/json")
-        headers.delete("content-length")
-        outgoing = new Request(request.url, {
-          method: request.method, headers, body: JSON.stringify(apiChatPayload(payload)),
-          signal: request.signal, redirect: "error",
-        })
-      }
-      const response = await fetch(outgoing)
-      const responseHeaders = new Headers(response.headers)
-      responseHeaders.set("x-magpie-sign-in", [401, 403].includes(response.status) ? "expired" : "kept")
-      return new Response(response.body, { status: response.status, statusText: response.statusText, headers: responseHeaders })
-    },
-  }
+function seededCatalog() {
+  return Object.entries(MODELS).map(([id, model]) => ({ id, model: id, ...model }))
 }
 
 // ---- browser SSO login (CDP) ---------------------------------------------
@@ -437,11 +442,28 @@ function freePort() {
   })
 }
 
-// Let the browser follow the same SSO entry as the website, with its normal
-// User-Agent and cookies.
+// The website's own sign-in button opens this entry and hands ADFS the page
+// that stores ?token= afterwards, so the plugin takes the same route.
 function loginUrl(base = DEFAULT_BASE) {
   const root = base.replace(/\/+$/, "")
-  return root + "/sso/adfs/login?redirect_uri=" + encodeURIComponent(root + "/workspace/chats/new")
+  return root + "/sso/adfs/login?redirect_uri=" + encodeURIComponent(root)
+}
+
+// ADFS first answers /adfs/ls/wia and waits for Windows Integrated
+// Authentication. A machine outside the domain has no ticket, so the sign-in
+// would hang on that URL forever; the forms endpoint is the same request with
+// a password form instead.
+function formsUrl(url) {
+  return url.replace(/\/adfs\/ls\/wia(?=\?|$)/i, "/adfs/ls/")
+}
+
+function isSignInPage(url) {
+  try {
+    const path = new URL(url).pathname
+    return /\/adfs\//i.test(path) || /\/sso\/adfs\/login/i.test(path)
+  } catch {
+    return false
+  }
 }
 
 function cdpEval(wsUrl, expression, timeout = 3000) {
@@ -488,6 +510,23 @@ function markedPort(profile) {
     return Number.isInteger(port) && port > 0 && port < 65536 ? port : 0
   } catch {
     return 0
+  }
+}
+
+// The pid lets a later plugin host stop a hidden browser that no longer
+// closes through CDP, so a visible sign-in window can take the profile back.
+function pidMarker(profile) {
+  return join(profile, "cdp-pid")
+}
+
+function killMarkedBrowser(profile) {
+  try {
+    const pid = Number(readFileSync(pidMarker(profile), "utf8").trim())
+    if (!Number.isInteger(pid) || pid <= 0) return false
+    process.kill(pid)
+    return true
+  } catch {
+    return false
   }
 }
 
@@ -599,15 +638,137 @@ async function closeBrowser(port, profile) {
     if (await cdpAnswers(port)) return false
     if (markedPort(profile) === port) {
       try { unlinkSync(portMarker(profile)) } catch {}
+      try { unlinkSync(pidMarker(profile)) } catch {}
       try { unlinkSync(join(profile, "cdp-mode")) } catch {}
     }
     return true
   } catch { return false }
 }
 
+// The integrated-auth endpoint waits for a Windows ticket that a machine
+// outside the domain cannot produce. Give real WIA time to finish, then take
+// the password form that sits behind the same SAML request.
+const WIA_GRACE = 4000
+// The app root serves a document without storage access and redirects itself;
+// give it time to land before deciding it has no session.
+const APP_GRACE = 3000
+const SSO_RETRY = 20_000
+const KEEPER_TIMEOUT = 60_000
+const KEEPER_WARM = Number(process.env.VETRA_KEEPER_WARM ?? 60 * 60_000)
+
+async function browserTarget(port) {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) })
+    if (!response.ok) return ""
+    const version = await response.json()
+    return typeof version?.webSocketDebuggerUrl === "string" ? version.webSocketDebuggerUrl : ""
+  } catch {
+    return ""
+  }
+}
+
+async function pagesOf(port) {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1500) })
+    if (!response.ok) return []
+    const targets = await response.json()
+    return (Array.isArray(targets) ? targets : []).filter((t) => t?.type === "page" && t.webSocketDebuggerUrl && t.url)
+  } catch {
+    return []
+  }
+}
+
+// ADFS hands out a session cookie, and Chromium keeps those in memory only.
+// Copying them into a hidden browser after a sign-in keeps the session alive,
+// so the next renewal can mint a token without a password.
+async function browserCookies(port) {
+  const wsUrl = await browserTarget(port)
+  if (!wsUrl) return []
+  try {
+    const { cookies } = await cdpCall(wsUrl, "Storage.getCookies", {})
+    return Array.isArray(cookies) ? cookies : []
+  } catch {
+    return []
+  }
+}
+
+async function applyCookies(port, cookies) {
+  if (!cookies?.length) return false
+  const wsUrl = await browserTarget(port)
+  if (!wsUrl) return false
+  try {
+    await cdpCall(wsUrl, "Storage.setCookies", { cookies })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function tokenOf(page) {
+  const raw = await cdpEval(page.webSocketDebuggerUrl, `localStorage.getItem(${JSON.stringify(TOKEN_KEY)})`).catch(() => undefined)
+  if (typeof raw !== "string" || !raw.trim()) return null
+  try { return parseToken(raw) } catch { return null }
+}
+
+// warmKeeper renews the token in a second tab of the hidden browser long
+// before expiry. The tab goes through the same SSO entry, so the ADFS session
+// that the keeper holds stays active; the keeper's own page is left alone, so a
+// failed warm-up cannot leave it stuck on a sign-in form.
+async function warmKeeper(base = DEFAULT_BASE, profile = profileDir()) {
+  if (renewing.has(renewalScope(base))) return false
+  const port = markedPort(profile)
+  if (!port || !(await cdpAnswers(port))) return false
+  let mode = ""
+  try { mode = readFileSync(join(profile, "cdp-mode"), "utf8").trim() } catch {}
+  if (mode !== "headless") return false
+  const wsUrl = await browserTarget(port)
+  if (!wsUrl) return false
+  const deadline = Date.now() + KEEPER_TIMEOUT
+  let targetId = ""
+  try {
+    ({ targetId } = await cdpCall(wsUrl, "Target.createTarget", { url: loginUrl(base) }))
+    while (targetId && Date.now() < deadline) {
+      for (const page of await pagesOf(port)) {
+        if (page.id !== targetId) continue
+        const creds = await tokenOf(page)
+        if (creds && !creds.expired) return true
+      }
+      await new Promise((resolve) => setTimeout(resolve, 750))
+    }
+    return false
+  } catch {
+    return false
+  } finally {
+    if (targetId) await cdpCall(wsUrl, "Target.closeTarget", { targetId }).catch(() => null)
+  }
+}
+
+function keepSessionWarm(base) {
+  if (globalThis.__vetraKeepWarm || !(KEEPER_WARM > 0)) return
+  const timer = setInterval(() => { warmKeeper(base).catch(() => null) }, KEEPER_WARM)
+  timer.unref?.()
+  globalThis.__vetraKeepWarm = timer
+}
+
+// A hidden browser that owns the profile keeps the ADFS session for later
+// renewals. It stays on a blank page so no token is minted before it is needed.
+async function startKeeper(base, cookies) {
+  if (!cookies?.length) return false
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await openBrowserLogin(base, "", { background: true, cookies, stay: true })
+      return true
+    } catch {
+      // The window that just closed may still hold the profile lock.
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+  }
+  return false
+}
+
 // Background renewal must never open or focus a window. Explicit sign-in
 // keeps password and MFA prompts visible in the persisted profile.
-async function openBrowserLogin(base = DEFAULT_BASE, previousToken = "", { background = false, resumeOnly = false } = {}) {
+async function openBrowserLogin(base = DEFAULT_BASE, previousToken = "", { background = false, cookies = [], stay = false } = {}) {
   const browser = findBrowser()
   if (!browser) {
     throw new Error("未找到 Edge 或 Chrome，请设置 VETRA_BROWSER")
@@ -615,9 +776,10 @@ async function openBrowserLogin(base = DEFAULT_BASE, previousToken = "", { backg
   const profile = profileDir()
   mkdirSync(profile, { recursive: true, mode: 0o700 })
   try { chmodSync(profile, 0o700) } catch {}
-  const url = loginUrl(base)
-  const home = base.replace(/\/+$/, "") + "/"
-  const appPath = new URL(base).pathname.replace(/\/+$/, "")
+  const signIn = loginUrl(base)
+  // Background renewal opens the app first: a still-valid token in the profile
+  // is used as is. The visible window goes straight to ADFS.
+  const startUrl = stay ? "about:blank" : background ? base + "/" : signIn
   const allowedHosts = new Set([
     new URL(base).hostname,
     "nextora.lenovo.com",
@@ -633,7 +795,7 @@ async function openBrowserLogin(base = DEFAULT_BASE, previousToken = "", { backg
       "--auth-server-whitelist=*.lenovo.com",
       "--auth-negotiate-delegate-whitelist=*.lenovo.com",
       ...(background ? ["--headless=new"] : ["--new-window"]),
-      home,
+      startUrl,
     ]
     // detached: the window must outlive the plugin host, which magpie restarts
     // between a sign-in's steps; the marker lets the next call find it again.
@@ -642,6 +804,7 @@ async function openBrowserLogin(base = DEFAULT_BASE, previousToken = "", { backg
     try {
       writeFileSync(portMarker(profile), String(port))
       writeFileSync(join(profile, "cdp-mode"), background ? "headless" : "visible")
+      if (child.pid) writeFileSync(pidMarker(profile), String(child.pid), { mode: 0o600 })
     } catch {}
     return child
   }
@@ -653,13 +816,22 @@ async function openBrowserLogin(base = DEFAULT_BASE, previousToken = "", { backg
   let headless = false
   try { headless = readFileSync(join(profile, "cdp-mode"), "utf8") === "headless" } catch {}
   if (live && headless && !background) {
-    if (!(await closeBrowser(marked, profile))) {
-      throw new Error("后台登录浏览器尚未退出，请稍后重试网页登录")
+    let stopped = await closeBrowser(marked, profile)
+    if (!stopped) {
+      // A hidden browser that no longer answers has to give the profile back
+      // before a visible sign-in window can open.
+      stopped = killMarkedBrowser(profile)
+      const deadline = Date.now() + 3000
+      while (stopped && Date.now() < deadline && await cdpAnswers(marked)) {
+        await new Promise((resolve) => setTimeout(resolve, 200))
+      }
+      stopped = !(await cdpAnswers(marked))
     }
+    if (!stopped) throw new Error("后台登录浏览器尚未退出，请稍后重试网页登录")
     live = false
   }
   if (live) {
-    // Keep the current sign-in page, including any password or MFA in progress.
+    // Keep the current page, including any password or MFA in progress.
     port = marked
   } else {
     port = marked || await freePort()
@@ -681,6 +853,15 @@ async function openBrowserLogin(base = DEFAULT_BASE, previousToken = "", { backg
       throw error
     }
   }
+  if (cookies.length && !live) {
+    // Cookies are handed to a fresh hidden browser, then it resumes the same
+    // SSO entry the website uses.
+    await applyCookies(port, cookies)
+    if (!stay) {
+      const page = (await pagesOf(port))[0]
+      if (page) await cdpCall(page.webSocketDebuggerUrl, "Page.navigate", { url: signIn }).catch(() => null)
+    }
+  }
   if (!background) await ensureVisibleWindow(port)
   let exited = false
   const watch = (c) => {
@@ -690,80 +871,89 @@ async function openBrowserLogin(base = DEFAULT_BASE, previousToken = "", { backg
   }
   watch(child)
 
-  const close = async () => {
-    if (!child || (!background && (child.exitCode !== null || child.signalCode !== null))) return
+  const close = async (force = false) => {
+    if (!force && !child) return
+    if (!force && !background && (child.exitCode !== null || child.signalCode !== null)) return
     await closeBrowser(port, profile)
   }
 
   const waitForToken = async (timeoutMs = 10 * 60_000) => {
     const deadline = Date.now() + timeoutMs
-    let startedRenewal = false
-    let switchedToForms = false
+    let startedSignIn = false
+    let stuckAt = 0
+    let idleAt = 0
+    const wiaSeen = new Map()
     while (Date.now() < deadline) {
       if (exited && !(await cdpAnswers(port))) break
       try {
-        const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1500) })
-        if (res.ok) {
-          const targets = await res.json()
-          const pages = Array.isArray(targets) ? targets : []
-          const loginPending = pages.some(t => t?.type === "page" && /\/adfs\/ls(?:\/|\?|$)/i.test(t.url ?? ""))
-          for (const t of pages) {
-            if (t?.type !== "page" || !t.webSocketDebuggerUrl || !t.url) continue
-            if (!resumeOnly && !switchedToForms && /\/adfs\/ls\/wia(?:\?|$)/i.test(t.url)) {
-              const href = await cdpEval(t.webSocketDebuggerUrl, "location.href").catch(() => "")
-              if (typeof href === "string" && href.startsWith("chrome-error://")) {
-                switchedToForms = true
-                await cdpCall(t.webSocketDebuggerUrl, "Page.navigate", {
-                  url: t.url.replace(/\/wia(?=\?|$)/i, "/"),
-                }).catch(() => null)
-                continue
-              }
+        const pages = await pagesOf(port)
+        let signInPending = false
+        for (const t of pages) {
+          if (/\/adfs\/ls\/wia(?:\?|$)/i.test(t.url)) {
+            const seenAt = wiaSeen.get(t.id)
+            if (seenAt === undefined) wiaSeen.set(t.id, Date.now())
+            else if (Date.now() - seenAt >= WIA_GRACE) {
+              wiaSeen.delete(t.id)
+              await cdpCall(t.webSocketDebuggerUrl, "Page.navigate", { url: formsUrl(t.url) }).catch(() => null)
             }
-            let host = ""
-            try { host = new URL(t.url).hostname } catch {}
-            if (!allowedHosts.has(host)) continue
-            const raw = await cdpEval(t.webSocketDebuggerUrl, `localStorage.getItem(${JSON.stringify(TOKEN_KEY)})`).catch(() => undefined)
-            if (raw !== null && typeof raw !== "string") continue
-            let creds
-            try { if (typeof raw === "string" && raw.trim()) creds = parseToken(raw) } catch {}
-            if (creds && !creds.expired && creds.token !== previousToken) {
-              try { unlinkSync(join(profile, "renewal-retry-at")) } catch {}
-              return creds
-            }
-            // A reused page can have no token, an expired token, or the same
-            // still-valid token that caused a proactive renewal. All need SSO.
-            // Preserve an ADFS/password/MFA page already in progress.
-            const pagePath = new URL(t.url).pathname.replace(/\/+$/, "")
-            const appPage = pagePath === appPath || pagePath === appPath + "/workspace" || pagePath.startsWith(appPath + "/workspace/")
-            if (!resumeOnly && !startedRenewal && !loginPending && appPage && (creds?.expired || previousToken)) {
-              startedRenewal = true
-              if (creds?.expired) {
-                await cdpEval(t.webSocketDebuggerUrl, `localStorage.removeItem(${JSON.stringify(TOKEN_KEY)})`).catch(() => null)
-              }
-              await cdpCall(t.webSocketDebuggerUrl, "Page.navigate", { url }).catch(() => null)
+            signInPending = true
+            continue
+          }
+          if (isSignInPage(t.url)) {
+            signInPending = true
+            continue
+          }
+          let host = ""
+          try { host = new URL(t.url).hostname } catch {}
+          if (!allowedHosts.has(host)) continue
+          const creds = await tokenOf(t)
+          if (!creds || creds.expired || creds.token === previousToken) continue
+          return creds
+        }
+        // Nothing usable on this page, whether it is the app, its /login
+        // screen or a blank target: drive the website's own SSO entry.
+        if (!signInPending) {
+          stuckAt = 0
+          if (!idleAt) idleAt = Date.now()
+          if (!startedSignIn && pages.length && Date.now() - idleAt >= APP_GRACE) {
+            startedSignIn = true
+            await cdpCall(pages[0].webSocketDebuggerUrl, "Page.navigate", { url: signIn }).catch(() => null)
+          }
+        } else {
+          idleAt = 0
+          // A hidden keeper left on ADFS by an earlier attempt gets one fresh
+          // round trip through the SSO entry; a visible window keeps whatever
+          // the user is typing.
+          if (background && headless && pages.length) {
+            if (!stuckAt) stuckAt = Date.now()
+            else if (!startedSignIn && Date.now() - stuckAt >= SSO_RETRY) {
+              startedSignIn = true
+              await cdpCall(pages[0].webSocketDebuggerUrl, "Page.navigate", { url: signIn }).catch(() => null)
             }
           }
         }
       } catch {}
-      if (resumeOnly) break
       await new Promise((r) => setTimeout(r, 750))
     }
     if (!(await cdpAnswers(port))) throw new Error("登录窗口已关闭，请重新点击登录")
-    if (background) throw new Error("Vetra 静默续期未完成，请手动选择网页登录完成密码或验证码验证")
+    if (background) throw new Error("Vetra 静默续期未完成，请选择网页登录完成密码或验证码验证")
     throw new Error("登录等待超时，浏览器窗口已保留。请在原窗口完成登录后重试")
   }
 
-  return { waitForToken, close }
+  return { waitForToken, close, cookies: () => browserCookies(port) }
 }
 
 const renewing = new Map()
 
-async function signInWithBrowser(base, timeoutMs, previousToken, resumeOnly) {
-  const session = await openBrowserLogin(base, previousToken, { background: true, resumeOnly })
+// A successful renewal leaves the hidden browser running: that process is the
+// session keeper. A failed one frees the profile so a manual sign-in can use it.
+async function renewInBrowser(base, previousToken) {
+  const session = await openBrowserLogin(base, previousToken, { background: true })
   try {
-    return await session.waitForToken(timeoutMs)
-  } finally {
-    await session.close()
+    return await session.waitForToken(KEEPER_TIMEOUT)
+  } catch (error) {
+    await session.close(true)
+    throw error
   }
 }
 
@@ -788,31 +978,17 @@ async function renewCredentials(base = DEFAULT_BASE, previousToken = "") {
   if (cached?.previousTokens.has(previousToken) && !parseToken(cached.creds.token).expired) return cached.creds
   if (renewing.has(scope)) return renewing.get(scope)
   const pending = (async () => {
-    const profile = profileDir()
-    const retryFile = join(profile, "renewal-retry-at")
-    let retryAt = 0
-    try { retryAt = Number(readFileSync(retryFile, "utf8")) || 0 } catch {}
-    const port = markedPort(profile)
-    // A manual login may have completed during backoff. Read its existing
-    // window without opening or focusing one, including after a host restart.
-    const resumeOnly = Date.now() < retryAt
-    if (resumeOnly && !(port && await cdpAnswers(port))) {
-      throw Object.assign(new Error("Vetra 登录续期暂未完成，请稍后重试；手动登录可立即重试"), { signIn: "kept" })
-    }
     try {
-      const creds = await signInWithBrowser(base, 30_000, previousToken, resumeOnly)
+      const creds = await renewInBrowser(base, previousToken)
       const previousTokens = new Set(cached?.creds.token === previousToken ? cached.previousTokens : [])
       previousTokens.add(previousToken)
       renewedCredentials.set(scope, { previousTokens, creds })
       return creds
     } catch (error) {
-      if (!resumeOnly) {
-        try {
-          mkdirSync(profile, { recursive: true, mode: 0o700 })
-          writeFileSync(retryFile, String(Date.now() + 10 * 60_000), { mode: 0o600 })
-        } catch {}
-      }
-      error.signIn = "kept"
+      // A session that cannot renew is dead. Report it as expired so the host
+      // drops the account and offers sign-in again instead of keeping a token
+      // that no longer works and no button that replaces it.
+      error.signIn = "expired"
       throw error
     }
   })().finally(() => { renewing.delete(scope) })
@@ -1349,7 +1525,7 @@ function jsonResponse(status, body, signIn = "kept") {
 }
 
 async function handleOpenAIChat(payload, creds, opts) {
-  const model = resolveModel(payload.model)
+  const model = resolveModel(payload.model, DEFAULT_MODEL, opts.catalog)
   const stream = payload.stream === true
   const tools = selectTools(payload.tools)
   const plan = planConversation(payload.messages ?? [], opts, tools)
@@ -1429,7 +1605,7 @@ async function handleOpenAIChat(payload, creds, opts) {
 }
 
 async function handleAnthropicMessages(payload, creds, opts) {
-  const model = resolveModel(payload.model)
+  const model = resolveModel(payload.model, DEFAULT_MODEL, opts.catalog)
   const stream = payload.stream === true
   const tools = selectTools(payload.tools)
   const plan = planConversation(payload.messages ?? [], opts, tools, textOf(payload.system ?? ""))
@@ -1519,8 +1695,8 @@ async function handleAnthropicMessages(payload, creds, opts) {
 
 export async function VetraAuthPlugin(_input = {}, options = {}) {
   const base = (options?.base || DEFAULT_BASE).replace(/\/+$/, "")
-  const apiBase = (options?.apiBase || DEFAULT_API_BASE).replace(/\/+$/, "")
   const keepSystem = options?.keepSystem === true || process.env.KEEP_SYSTEM === "1"
+  keepSessionWarm(base)
 
   return {
     "chat.headers": async (input, output) => {
@@ -1546,55 +1722,12 @@ export async function VetraAuthPlugin(_input = {}, options = {}) {
 
     provider: {
       id: ID,
-      async models(provider, { auth } = {}) {
-        if (auth?.type === "api") {
-          let response
-          try { response = await apiModels(apiBase, apiKeyOf(auth)) } catch { return provider?.models ?? {} }
-          if ([401, 403].includes(response.status)) {
-            throw Object.assign(new Error("Vetra API key 无效或已被重置，请重新登录"), { signIn: "expired" })
-          }
-          if (!response.ok) return provider?.models ?? {}
-          const body = await response.json().catch(() => null)
-          if (!Array.isArray(body?.data) || body.data.some((model) => typeof model?.id !== "string" || !model.id.trim())) {
-            return provider?.models ?? {}
-          }
-          return Object.fromEntries(body.data.map((model) => {
-            const id = model.id.trim()
-            const details = {
-              ...API_MODELS[id],
-              name: model.display_name || API_MODELS[id]?.name || id,
-            }
-            return [id, modelEntry(id, details, apiBase, true)]
-          }))
-        }
-        let creds
-        try { creds = resolveCredentials(auth, base) } catch { return provider?.models ?? {} }
-        if (creds.expired) {
-          try { creds = await renewCredentials(base, creds.token) } catch { return provider?.models ?? {} }
-        }
-        try {
-          const res = await fetch(`${base}/api/models`, {
-            headers: { ...upstreamHeaders(creds), accept: "application/json" },
-            signal: AbortSignal.timeout(10_000),
-          })
-          if (res.status === 401 || res.status === 403) {
-            throw Object.assign(new Error("Vetra 登录已过期，请重新登录"), { signIn: "expired" })
-          }
-          if (!res.ok) return provider?.models ?? {}
-          const body = await res.json().catch(() => null)
-          const list = Array.isArray(body) ? body : body?.models ?? body?.data
-          if (!Array.isArray(list) || !list.length) return provider?.models ?? {}
-          const out = {}
-          for (const item of list) {
-            const id = String(item?.name || item?.id || "").trim()
-            if (!id) continue
-            out[id] = modelEntry(id, MODELS[id] ?? { name: item?.display_name || id }, base + "/v1", true)
-          }
-          return Object.keys(out).length ? out : provider?.models ?? {}
-        } catch (e) {
-          if (e?.signIn === "expired") throw e
-          return provider?.models ?? {}
-        }
+      // The catalog is the website's own /api/models response, so the provider
+      // lists exactly the models an account can pick there.
+      async models(provider) {
+        const models = await catalogOf(base, { refresh: true })
+        if (!models.length) return provider?.models ?? Object.fromEntries(seededCatalog().map((m) => [m.id, modelEntry(m.id, m, base + "/v1", true)]))
+        return Object.fromEntries(models.map((m) => [m.id, modelEntry(m.id, m, base + "/v1", true)]))
       },
     },
 
@@ -1605,7 +1738,6 @@ export async function VetraAuthPlugin(_input = {}, options = {}) {
       // require explicit sign-in instead of interrupting background polling.
       refreshLead: 60 * 60_000,
       refresh: async (auth) => {
-        if (auth?.type === "api") return auth
         const creds = await renewCredentials(base, auth?.access)
         return { access: creds.token, expires: creds.exp ? creds.exp * 1000 : 0, accountId: creds.itcode || "Vetra" }
       },
@@ -1619,13 +1751,18 @@ export async function VetraAuthPlugin(_input = {}, options = {}) {
             const session = await openBrowserLogin(base)
             return {
               url: "",
-              instructions: "在弹出的网页中完成登录，即可完成绑定。到期后会静默尝试续期；需要密码或验证码时，请手动选择网页登录。",
+              instructions: "在弹出的网页中完成登录即可绑定。插件会保留一个隐藏的登录会话，临近到期时自动续期；需要重新输入密码或验证码时，请再次选择网页登录。",
               method: "auto",
               opened: true,
               callback: async () => {
                 try {
                   const creds = await session.waitForToken()
+                  // The ADFS cookie lives only in this browser's memory. Hand
+                  // it to a hidden browser before closing the window, so the
+                  // next renewal can finish without a password.
+                  const cookies = await session.cookies().catch(() => [])
                   await session.close()
+                  if (cookies.length) await startKeeper(base, cookies)
                   return successOf(creds)
                 } catch (e) {
                   return { type: "failed", error: String(e?.message ?? e) }
@@ -1634,29 +1771,12 @@ export async function VetraAuthPlugin(_input = {}, options = {}) {
             }
           },
         },
-        { type: "api", label: "api-key登录", placeholder: "输入 api-key" },
       ],
 
       async usage(getAuth) {
         let auth
         try { auth = await getAuth() } catch (error) {
           return { error: String(error?.message ?? error), windows: [], signIn: "expired" }
-        }
-        if (auth?.type === "api") {
-          let key
-          try { key = apiKeyOf(auth) } catch (error) {
-            return { error: error.message, windows: [], signIn: "expired" }
-          }
-          try {
-            const response = await apiModels(apiBase, key)
-            if ([401, 403].includes(response.status)) {
-              return { error: "Vetra API key 无效或已被重置，请重新登录", windows: [], signIn: "expired" }
-            }
-            if (!response.ok) return { error: "Vetra API 返回 HTTP " + response.status, windows: [] }
-            return { plan: "Vetra api-key", windows: [] }
-          } catch (error) {
-            return { error: "Vetra API 连接失败: " + (error?.message ?? error), windows: [] }
-          }
         }
         let creds
         try {
@@ -1693,7 +1813,6 @@ export async function VetraAuthPlugin(_input = {}, options = {}) {
       },
 
       async loader(getAuth) {
-        if ((await getAuth())?.type === "api") return apiKeyLoader(getAuth, apiBase)
         return {
           baseURL: base + "/v1",
           apiKey: "vetra",
@@ -1705,7 +1824,8 @@ export async function VetraAuthPlugin(_input = {}, options = {}) {
 
             if (method === "GET" && /\/models$/.test(url.pathname)) {
               const created = Math.floor(Date.now() / 1000)
-              const data = Object.keys(MODELS).map((id) => ({ id, object: "model", created, owned_by: "vetra" }))
+              const catalog = await catalogOf(base)
+              const data = (catalog.length ? catalog : seededCatalog()).map((m) => ({ id: m.id, object: "model", created, owned_by: "vetra" }))
               return jsonResponse(200, { object: "list", data, has_more: false, first_id: data[0].id, last_id: data[data.length - 1].id })
             }
 
@@ -1737,10 +1857,11 @@ export async function VetraAuthPlugin(_input = {}, options = {}) {
             }
 
             try {
-              const effort = payload.reasoning_effort || payload.reasoning?.effort || DEFAULT_EFFORT
+              const effort = effortOf(payload.reasoning_effort || payload.reasoning?.effort)
+              const catalog = await catalogOf(base)
               const requestHeaders = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined))
               const sessionId = requestHeaders.get("x-vetra-session-id") || requestHeaders.get("x-session-id") || ""
-              const opts = { base, effort, keepSystem, signal, sessionId, account: creds.itcode, threadDir: join(profileDir(), "..", "threads") }
+              const opts = { base, effort, keepSystem, signal, sessionId, account: creds.itcode, catalog, threadDir: join(profileDir(), "..", "threads") }
               const route = /\/messages$/.test(url.pathname)
                 ? handleAnthropicMessages
                 : /\/chat\/completions$/.test(url.pathname)
@@ -1772,10 +1893,21 @@ export const _internal = {
   ID,
   NAME,
   MODELS,
+  EFFORTS,
   resolveModel,
+  effortOf,
+  catalogOf,
+  fetchCatalog,
+  seededCatalog,
+  loginUrl,
+  formsUrl,
+  isSignInPage,
+  warmKeeper,
+  startKeeper,
   parseToken,
   resolveCredentials,
   openBrowserLogin,
+  renewInBrowser,
   renewCredentials,
   extractSystemContext,
   flattenMessages,
