@@ -1,5 +1,7 @@
 # verta-magpie-auth
 
+> **English:** a [magpie](https://usemagpie.ai) provider plugin that puts **Vetra / NextOra** models into local coding agents: web (ADFS SSO) sign-in only, automatic session renewal in a hidden headless browser, upstream thread reuse, and bridging to OpenAI Chat Completions and Anthropic Messages with local tool calls.
+
 这是一个 [magpie](https://usemagpie.ai) 插件，用来把 Vetra 的模型接入本机编程工具。
 
 只支持一种登录方式：**网页登录**。插件通过独立的 Edge/Chrome profile 完成 ADFS 登录，把网页版会话桥接到 OpenAI Chat Completions 和 Anthropic Messages（含本地工具调用）。
