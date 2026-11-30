@@ -36,7 +36,7 @@ magpie plugin login vetra    # 打开登录窗口
 
 | 变量 / 选项 | 说明 |
 | --- | --- |
-| `base` / `VETRA_BASE` | 网页版地址，默认 `https://nextora.lenovo.com/consumer/softwarews` |
+| `base` / `VETRA_BASE` | 网页版地址，默认指向 Vetra 网页版入口，可覆盖为其他部署 |
 | `VETRA_BROWSER` | 指定 Edge/Chrome 可执行文件 |
 | `DATA_DIR` | 覆盖 profile、会话线程和 marker 的保存目录 |
 | `TOKEN_KEY` | localStorage 中的 token 键名，默认 `adfs_token` |
