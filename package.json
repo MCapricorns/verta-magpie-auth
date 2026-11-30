@@ -1,9 +1,18 @@
 {
   "name": "verta-magpie-auth",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "description": "Vetra / NextOra provider plugin for magpie: ADFS browser sign-in, automatic renewal, and OpenAI & Anthropic local tool calls",
   "type": "module",
   "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MCapricorns/verta-magpie-auth.git"
+  },
+  "homepage": "https://github.com/MCapricorns/verta-magpie-auth",
+  "bugs": "https://github.com/MCapricorns/verta-magpie-auth/issues",
   "scripts": {
     "test": "node auth.test.mjs && node scanner.test.mjs && node bridge.test.mjs && node thread.test.mjs"
   },
