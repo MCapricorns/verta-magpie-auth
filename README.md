@@ -31,9 +31,14 @@
 ## 使用
 
 ```
-magpie plugin add .          # 加载本地版本
-magpie plugin login vetra    # 打开登录窗口
+magpie plugin add github:MCapricorns/verta-magpie-auth   # 从 GitHub 安装，magpie 能看到版本号
+magpie plugin update                                    # 有新提交时升级到仓库最新版本
+magpie plugin login vetra                               # 打开登录窗口
 ```
+
+从 GitHub 安装时 magpie 会读出 `package.json` 的 `name` 和 `version`（`magpie plugin ls` 显示 `verta-magpie-auth 5.1.0`），所以升级前记得同步改 `version`。
+
+本地开发时改用 `magpie plugin add .` 直接加载工作区；它没有版本号，`magpie plugin update` 也不会碰它，改完代码要重新执行一次才生效。
 
 ## 配置
 
