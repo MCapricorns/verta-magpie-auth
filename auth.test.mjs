@@ -24,7 +24,7 @@ function tokenFor(exp, itcode = "fixture") {
 // The fixture models one Chromium process: pages with their own localStorage,
 // a cookie jar, and the CDP questions the plugin asks. spawn() starts a new
 // process; an existing marker makes the plugin reuse it instead.
-function fixture(t, { token = null, cookies = [], live = false, mode = "headless", pageUrl = APP, readyAt = 0, catalog = null, step = null, launcherExited = false } = {}) {
+function fixture(t, { token = null, cookies = [], live = false, mode = "headless", pageUrl = APP, readyAt = 0, stopsAt = null, catalog = null, step = null, launcherExited = false } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "vetra-auth-test-"))
   const profile = join(directory, "browser-profile")
   const marker = join(profile, "cdp-port")
@@ -34,6 +34,7 @@ function fixture(t, { token = null, cookies = [], live = false, mode = "headless
   const state = {
     now: EPOCH * 1000,
     readyAt,
+    stopsAt,
     token,
     cookies: [...cookies],
     pages: [],
@@ -63,6 +64,7 @@ function fixture(t, { token = null, cookies = [], live = false, mode = "headless
   })
   t.mock.method(childProcess, "spawn", (command, args) => {
     state.readyAt = readyAt
+    state.stopsAt = null
     const child = Object.assign(new EventEmitter(), {
       pid: 4000 + state.children.length,
       exitCode: launcherExited ? 0 : null,
@@ -80,7 +82,8 @@ function fixture(t, { token = null, cookies = [], live = false, mode = "headless
   t.mock.method(globalThis, "fetch", async (input) => {
     const url = String(input)
     if (url.endsWith("/json/version")) {
-      return state.now >= state.readyAt ? Response.json({ webSocketDebuggerUrl: "ws://browser.test/browser" }) : Response.json({}, { status: 503 })
+      const alive = state.now >= state.readyAt && (state.stopsAt === null || state.now < state.stopsAt)
+      return alive ? Response.json({ webSocketDebuggerUrl: "ws://browser.test/browser" }) : Response.json({}, { status: 503 })
     }
     if (url.endsWith("/json/list")) {
       return Response.json(state.pages.map((page) => ({ type: "page", id: page.id, url: page.url, webSocketDebuggerUrl: "ws://browser.test/" + page.id })))
@@ -179,6 +182,25 @@ test("an explicit sign-in opens the SSO entry, then hands its cookies to a hidde
   assert.ok(state.calls.some((call) => call.method === "Storage.setCookies"))
   assert.ok(state.calls.some((call) => call.method === "Browser.close"))
   assert.ok(existsSync(fixtureState.marker))
+})
+
+test("the keeper waits for the sign-in window to release the profile, then starts hidden", async (t) => {
+  const cookies = [{ name: "MSISAuth", domain: "stscn.lenovo.com", path: "/" }]
+  const { state } = fixture(t, { live: true, mode: "visible", token: tokenFor(7200), cookies, stopsAt: EPOCH * 1000 + 800 })
+  const started = await _internal.startKeeper(BASE, cookies)
+  assert.equal(started, true)
+  assert.equal(state.children.length, 1, "the visible window is never taken for the keeper")
+  assert.ok(state.children[0].args.includes("--headless=new"))
+  assert.equal(state.children[0].args.at(-1), "about:blank")
+})
+
+test("a keeper that never exposes its debug port is not reported as started", async (t) => {
+  const cookies = [{ name: "MSISAuth", domain: "stscn.lenovo.com", path: "/" }]
+  const { state } = fixture(t, { readyAt: Infinity, cookies })
+  const started = await _internal.startKeeper(BASE, cookies)
+  assert.equal(started, false)
+  assert.ok(state.children.length >= 1)
+  assert.ok(state.children.every(({ args }) => args.includes("--headless=new")), "only hidden launches are tried")
 })
 
 test("a visible sign-in window keeps its page when the login is not finished", async (t) => {

@@ -654,6 +654,10 @@ const WIA_GRACE = 4000
 const APP_GRACE = 3000
 const SSO_RETRY = 20_000
 const KEEPER_TIMEOUT = 60_000
+// How long the sign-in window gets to release the profile before the hidden
+// keeper takes it over, and the whole time the keeper may take to start.
+const PROFILE_RELEASE = 5_000
+const KEEPER_START = 15_000
 const KEEPER_WARM = Number(process.env.VETRA_KEEPER_WARM ?? 60 * 60_000)
 
 async function browserTarget(port) {
@@ -752,16 +756,45 @@ function keepSessionWarm(base) {
 
 // A hidden browser that owns the profile keeps the ADFS session for later
 // renewals. It stays on a blank page so no token is minted before it is needed.
+// The sign-in window releases the profile asynchronously, so the keeper waits
+// for it and retries until a headless browser really answers: a keeper that
+// never started is a session that has to be signed in for again.
 async function startKeeper(base, cookies) {
   if (!cookies?.length) return false
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      await openBrowserLogin(base, "", { background: true, cookies, stay: true })
-      return true
-    } catch {
-      // The window that just closed may still hold the profile lock.
+  const profile = profileDir()
+  const deadline = Date.now() + KEEPER_START
+  let released = false
+  while (Date.now() < deadline) {
+    const marked = markedPort(profile)
+    let mode = ""
+    try { mode = readFileSync(join(profile, "cdp-mode"), "utf8").trim() } catch {}
+    const markedLive = marked > 0 && (await cdpAnswers(marked))
+    if (markedLive && mode !== "headless") {
+      // A visible window cannot become the keeper. Wait for the one the sign-in
+      // just closed to give the profile back before a hidden one takes it.
+      if (!released) {
+        released = true
+        const until = Date.now() + PROFILE_RELEASE
+        while (Date.now() < until && await cdpAnswers(marked)) {
+          await new Promise((resolve) => setTimeout(resolve, 200))
+        }
+        continue
+      }
       await new Promise((resolve) => setTimeout(resolve, 500))
+      continue
     }
+    if (!markedLive) {
+      try {
+        await openBrowserLogin(base, "", { background: true, cookies, stay: true })
+      } catch {
+        // The profile lock can outlast one attempt; try again until the deadline.
+      }
+    }
+    const port = markedPort(profile)
+    let headless = ""
+    try { headless = readFileSync(join(profile, "cdp-mode"), "utf8").trim() } catch {}
+    if (headless === "headless" && port > 0 && (await cdpAnswers(port))) return true
+    await new Promise((resolve) => setTimeout(resolve, 500))
   }
   return false
 }
