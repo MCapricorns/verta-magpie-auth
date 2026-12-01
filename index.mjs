@@ -3,9 +3,10 @@
 //
 // Signs in through ADFS in Edge/Chrome (CDP) with a persisted profile and
 // bridges OpenAI Chat Completions and Anthropic Messages (including local
-// tools) onto Vetra's LangGraph runs/stream endpoint. The browser that
-// completed a sign-in stays alive headless, so its ADFS session can mint the
-// next token without asking for a password again.
+// tools) onto Vetra's LangGraph runs/stream endpoint. The website hands out a
+// session token with no refresh grant and no session that outlives its window,
+// so nothing is renewed behind the user's back: an expired token is reported
+// as expired and the user signs in again.
 
 import { spawn } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
@@ -326,18 +327,15 @@ function parseToken(raw) {
   return { token, itcode, claims, exp: Number.isFinite(exp) ? exp : 0, expired }
 }
 
-const renewedCredentials = new Map()
+// SIGN_IN_AGAIN is what every path says once the token can't be used any more:
+// the session token has no refresh grant, and the browser session it came from
+// is closed, so the website's own sign-in is the only way to a new one.
+const SIGN_IN_AGAIN = "Vetra 登录已过期，请在 magpie 中重新登录（网页登录）"
 
-function renewalScope(base) {
-  return profileDir() + "\0" + base.replace(/\/+$/, "")
-}
-
-function resolveCredentials(auth, base = DEFAULT_BASE) {
+function resolveCredentials(auth) {
   // Only a web sign-in carries a session token. An api-key entry left over
   // from an older install has nothing this provider can use.
   const candidate = String(auth?.access ?? "").trim() || (auth?.type === "api" ? "" : String(auth?.key ?? "").trim())
-  const cached = renewedCredentials.get(renewalScope(base))
-  if (cached?.previousTokens.has(candidate) && !parseToken(cached.creds.token).expired) return cached.creds
   if (candidate) return parseToken(candidate)
   return { token: "", itcode: "", claims: {}, exp: 0, expired: true }
 }
@@ -513,23 +511,6 @@ function markedPort(profile) {
   }
 }
 
-// The pid lets a later plugin host stop a hidden browser that no longer
-// closes through CDP, so a visible sign-in window can take the profile back.
-function pidMarker(profile) {
-  return join(profile, "cdp-pid")
-}
-
-function killMarkedBrowser(profile) {
-  try {
-    const pid = Number(readFileSync(pidMarker(profile), "utf8").trim())
-    if (!Number.isInteger(pid) || pid <= 0) return false
-    process.kill(pid)
-    return true
-  } catch {
-    return false
-  }
-}
-
 async function cdpAnswers(port) {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(700) })
@@ -565,7 +546,7 @@ function cdpCall(wsUrl, method, params) {
 
 // ensureVisibleWindow brings a sign-in window that opened off screen back, in the
 // place a new window would take: Chromium hands a window opened by a running
-// instance the profile's remembered bounds, and a renewal left those far away.
+// instance the profile's remembered bounds, which may be nowhere visible.
 async function ensureVisibleWindow(port) {
   try {
     const version = await (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) })).json()
@@ -638,8 +619,6 @@ async function closeBrowser(port, profile) {
     if (await cdpAnswers(port)) return false
     if (markedPort(profile) === port) {
       try { unlinkSync(portMarker(profile)) } catch {}
-      try { unlinkSync(pidMarker(profile)) } catch {}
-      try { unlinkSync(join(profile, "cdp-mode")) } catch {}
     }
     return true
   } catch { return false }
@@ -652,24 +631,6 @@ const WIA_GRACE = 4000
 // The app root serves a document without storage access and redirects itself;
 // give it time to land before deciding it has no session.
 const APP_GRACE = 3000
-const SSO_RETRY = 20_000
-const KEEPER_TIMEOUT = 60_000
-// How long the sign-in window gets to release the profile before the hidden
-// keeper takes it over, and the whole time the keeper may take to start.
-const PROFILE_RELEASE = 5_000
-const KEEPER_START = 15_000
-const KEEPER_WARM = Number(process.env.VETRA_KEEPER_WARM ?? 60 * 60_000)
-
-async function browserTarget(port) {
-  try {
-    const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) })
-    if (!response.ok) return ""
-    const version = await response.json()
-    return typeof version?.webSocketDebuggerUrl === "string" ? version.webSocketDebuggerUrl : ""
-  } catch {
-    return ""
-  }
-}
 
 async function pagesOf(port) {
   try {
@@ -682,126 +643,18 @@ async function pagesOf(port) {
   }
 }
 
-// ADFS hands out a session cookie, and Chromium keeps those in memory only.
-// Copying them into a hidden browser after a sign-in keeps the session alive,
-// so the next renewal can mint a token without a password.
-async function browserCookies(port) {
-  const wsUrl = await browserTarget(port)
-  if (!wsUrl) return []
-  try {
-    const { cookies } = await cdpCall(wsUrl, "Storage.getCookies", {})
-    return Array.isArray(cookies) ? cookies : []
-  } catch {
-    return []
-  }
-}
-
-async function applyCookies(port, cookies) {
-  if (!cookies?.length) return false
-  const wsUrl = await browserTarget(port)
-  if (!wsUrl) return false
-  try {
-    await cdpCall(wsUrl, "Storage.setCookies", { cookies })
-    return true
-  } catch {
-    return false
-  }
-}
-
+// tokenOf reads the token the website keeps for a signed-in page.
 async function tokenOf(page) {
   const raw = await cdpEval(page.webSocketDebuggerUrl, `localStorage.getItem(${JSON.stringify(TOKEN_KEY)})`).catch(() => undefined)
   if (typeof raw !== "string" || !raw.trim()) return null
   try { return parseToken(raw) } catch { return null }
 }
 
-// warmKeeper renews the token in a second tab of the hidden browser long
-// before expiry. The tab goes through the same SSO entry, so the ADFS session
-// that the keeper holds stays active; the keeper's own page is left alone, so a
-// failed warm-up cannot leave it stuck on a sign-in form.
-async function warmKeeper(base = DEFAULT_BASE, profile = profileDir()) {
-  if (renewing.has(renewalScope(base))) return false
-  const port = markedPort(profile)
-  if (!port || !(await cdpAnswers(port))) return false
-  let mode = ""
-  try { mode = readFileSync(join(profile, "cdp-mode"), "utf8").trim() } catch {}
-  if (mode !== "headless") return false
-  const wsUrl = await browserTarget(port)
-  if (!wsUrl) return false
-  const deadline = Date.now() + KEEPER_TIMEOUT
-  let targetId = ""
-  try {
-    ({ targetId } = await cdpCall(wsUrl, "Target.createTarget", { url: loginUrl(base) }))
-    while (targetId && Date.now() < deadline) {
-      for (const page of await pagesOf(port)) {
-        if (page.id !== targetId) continue
-        const creds = await tokenOf(page)
-        if (creds && !creds.expired) return true
-      }
-      await new Promise((resolve) => setTimeout(resolve, 750))
-    }
-    return false
-  } catch {
-    return false
-  } finally {
-    if (targetId) await cdpCall(wsUrl, "Target.closeTarget", { targetId }).catch(() => null)
-  }
-}
-
-function keepSessionWarm(base) {
-  if (globalThis.__vetraKeepWarm || !(KEEPER_WARM > 0)) return
-  const timer = setInterval(() => { warmKeeper(base).catch(() => null) }, KEEPER_WARM)
-  timer.unref?.()
-  globalThis.__vetraKeepWarm = timer
-}
-
-// A hidden browser that owns the profile keeps the ADFS session for later
-// renewals. It stays on a blank page so no token is minted before it is needed.
-// The sign-in window releases the profile asynchronously, so the keeper waits
-// for it and retries until a headless browser really answers: a keeper that
-// never started is a session that has to be signed in for again.
-async function startKeeper(base, cookies) {
-  if (!cookies?.length) return false
-  const profile = profileDir()
-  const deadline = Date.now() + KEEPER_START
-  let released = false
-  while (Date.now() < deadline) {
-    const marked = markedPort(profile)
-    let mode = ""
-    try { mode = readFileSync(join(profile, "cdp-mode"), "utf8").trim() } catch {}
-    const markedLive = marked > 0 && (await cdpAnswers(marked))
-    if (markedLive && mode !== "headless") {
-      // A visible window cannot become the keeper. Wait for the one the sign-in
-      // just closed to give the profile back before a hidden one takes it.
-      if (!released) {
-        released = true
-        const until = Date.now() + PROFILE_RELEASE
-        while (Date.now() < until && await cdpAnswers(marked)) {
-          await new Promise((resolve) => setTimeout(resolve, 200))
-        }
-        continue
-      }
-      await new Promise((resolve) => setTimeout(resolve, 500))
-      continue
-    }
-    if (!markedLive) {
-      try {
-        await openBrowserLogin(base, "", { background: true, cookies, stay: true })
-      } catch {
-        // The profile lock can outlast one attempt; try again until the deadline.
-      }
-    }
-    const port = markedPort(profile)
-    let headless = ""
-    try { headless = readFileSync(join(profile, "cdp-mode"), "utf8").trim() } catch {}
-    if (headless === "headless" && port > 0 && (await cdpAnswers(port))) return true
-    await new Promise((resolve) => setTimeout(resolve, 500))
-  }
-  return false
-}
-
-// Background renewal must never open or focus a window. Explicit sign-in
-// keeps password and MFA prompts visible in the persisted profile.
-async function openBrowserLogin(base = DEFAULT_BASE, previousToken = "", { background = false, cookies = [], stay = false } = {}) {
+// The sign-in window opens the website's own SSO entry in the plugin's own
+// profile and stays until a password or a code is typed into it. Nothing opens
+// it but the user: a lapsed sign-in is reported, never renewed in the
+// background, so no window ever appears on its own.
+async function openBrowserLogin(base = DEFAULT_BASE) {
   const browser = findBrowser()
   if (!browser) {
     throw new Error("未找到 Edge 或 Chrome，请设置 VETRA_BROWSER")
@@ -810,9 +663,6 @@ async function openBrowserLogin(base = DEFAULT_BASE, previousToken = "", { backg
   mkdirSync(profile, { recursive: true, mode: 0o700 })
   try { chmodSync(profile, 0o700) } catch {}
   const signIn = loginUrl(base)
-  // Background renewal opens the app first: a still-valid token in the profile
-  // is used as is. The visible window goes straight to ADFS.
-  const startUrl = stay ? "about:blank" : background ? base + "/" : signIn
   const allowedHosts = new Set([
     new URL(base).hostname,
     "nextora.lenovo.com",
@@ -827,18 +677,14 @@ async function openBrowserLogin(base = DEFAULT_BASE, previousToken = "", { backg
       "--no-default-browser-check",
       "--auth-server-whitelist=*.lenovo.com",
       "--auth-negotiate-delegate-whitelist=*.lenovo.com",
-      ...(background ? ["--headless=new"] : ["--new-window"]),
-      startUrl,
+      "--new-window",
+      signIn,
     ]
     // detached: the window must outlive the plugin host, which magpie restarts
     // between a sign-in's steps; the marker lets the next call find it again.
     const child = spawn(browser, args, { stdio: "ignore", detached: true })
     child.unref()
-    try {
-      writeFileSync(portMarker(profile), String(port))
-      writeFileSync(join(profile, "cdp-mode"), background ? "headless" : "visible")
-      if (child.pid) writeFileSync(pidMarker(profile), String(child.pid), { mode: 0o600 })
-    } catch {}
+    try { writeFileSync(portMarker(profile), String(port)) } catch {}
     return child
   }
 
@@ -846,22 +692,16 @@ async function openBrowserLogin(base = DEFAULT_BASE, previousToken = "", { backg
   let child = null
   const marked = markedPort(profile)
   let live = marked > 0 && (await cdpAnswers(marked))
-  let headless = false
-  try { headless = readFileSync(join(profile, "cdp-mode"), "utf8") === "headless" } catch {}
-  if (live && headless && !background) {
-    let stopped = await closeBrowser(marked, profile)
-    if (!stopped) {
-      // A hidden browser that no longer answers has to give the profile back
-      // before a visible sign-in window can open.
-      stopped = killMarkedBrowser(profile)
-      const deadline = Date.now() + 3000
-      while (stopped && Date.now() < deadline && await cdpAnswers(marked)) {
-        await new Promise((resolve) => setTimeout(resolve, 200))
-      }
-      stopped = !(await cdpAnswers(marked))
+  // A hidden session keeper from a release that renewed in the background can
+  // still hold the profile. It answers like a window and shows nothing, so it
+  // has to go before a sign-in can be typed into.
+  if (live) {
+    let mode = ""
+    try { mode = readFileSync(join(profile, "cdp-mode"), "utf8").trim() } catch {}
+    if (mode === "headless") {
+      if (!(await closeBrowser(marked, profile))) throw new Error("后台登录浏览器尚未退出，请稍后重试网页登录")
+      live = false
     }
-    if (!stopped) throw new Error("后台登录浏览器尚未退出，请稍后重试网页登录")
-    live = false
   }
   if (live) {
     // Keep the current page, including any password or MFA in progress.
@@ -869,33 +709,11 @@ async function openBrowserLogin(base = DEFAULT_BASE, previousToken = "", { backg
   } else {
     port = marked || await freePort()
     child = launch(port)
-    try {
-      const state = await settle(child, port, 30_000)
-      if (state === "silent") {
-        throw new Error(background
-          ? "Vetra 静默续期无法连接浏览器调试端口，请检查 Edge/Chrome 的 RemoteDebuggingAllowed 策略及本机安全软件后手动登录"
-          : "登录窗口已保留，但 30 秒内无法连接本机调试端口。请检查 Edge/Chrome 的 RemoteDebuggingAllowed 策略及本机安全软件，处理后重试")
-      }
-      if (state === "exited") {
-        throw new Error("登录浏览器已退出，或该专用 profile 已被其它窗口占用。请关闭使用该 profile 的旧登录窗口后重试，或用 VETRA_BROWSER 指定浏览器")
-      }
-    } catch (error) {
-      if (background && !(await closeBrowser(port, profile)) && child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGTERM")
-      }
-      throw error
-    }
+    const state = await settle(child, port, 30_000)
+    if (state === "silent") throw new Error("登录窗口已保留，但 30 秒内无法连接本机调试端口。请检查 Edge/Chrome 的 RemoteDebuggingAllowed 策略及本机安全软件，处理后重试")
+    if (state === "exited") throw new Error("登录浏览器已退出，或该专用 profile 已被其它窗口占用。请关闭使用该 profile 的旧登录窗口后重试，或用 VETRA_BROWSER 指定浏览器")
   }
-  if (cookies.length && !live) {
-    // Cookies are handed to a fresh hidden browser, then it resumes the same
-    // SSO entry the website uses.
-    await applyCookies(port, cookies)
-    if (!stay) {
-      const page = (await pagesOf(port))[0]
-      if (page) await cdpCall(page.webSocketDebuggerUrl, "Page.navigate", { url: signIn }).catch(() => null)
-    }
-  }
-  if (!background) await ensureVisibleWindow(port)
+  await ensureVisibleWindow(port)
   let exited = false
   const watch = (c) => {
     if (!c) return
@@ -904,16 +722,13 @@ async function openBrowserLogin(base = DEFAULT_BASE, previousToken = "", { backg
   }
   watch(child)
 
-  const close = async (force = false) => {
-    if (!force && !child) return
-    if (!force && !background && (child.exitCode !== null || child.signalCode !== null)) return
+  const close = async () => {
     await closeBrowser(port, profile)
   }
 
   const waitForToken = async (timeoutMs = 10 * 60_000) => {
     const deadline = Date.now() + timeoutMs
     let startedSignIn = false
-    let stuckAt = 0
     let idleAt = 0
     const wiaSeen = new Map()
     while (Date.now() < deadline) {
@@ -940,54 +755,26 @@ async function openBrowserLogin(base = DEFAULT_BASE, previousToken = "", { backg
           try { host = new URL(t.url).hostname } catch {}
           if (!allowedHosts.has(host)) continue
           const creds = await tokenOf(t)
-          if (!creds || creds.expired || creds.token === previousToken) continue
+          if (!creds || creds.expired) continue
           return creds
         }
         // Nothing usable on this page, whether it is the app, its /login
         // screen or a blank target: drive the website's own SSO entry.
         if (!signInPending) {
-          stuckAt = 0
           if (!idleAt) idleAt = Date.now()
           if (!startedSignIn && pages.length && Date.now() - idleAt >= APP_GRACE) {
             startedSignIn = true
             await cdpCall(pages[0].webSocketDebuggerUrl, "Page.navigate", { url: signIn }).catch(() => null)
           }
-        } else {
-          idleAt = 0
-          // A hidden keeper left on ADFS by an earlier attempt gets one fresh
-          // round trip through the SSO entry; a visible window keeps whatever
-          // the user is typing.
-          if (background && headless && pages.length) {
-            if (!stuckAt) stuckAt = Date.now()
-            else if (!startedSignIn && Date.now() - stuckAt >= SSO_RETRY) {
-              startedSignIn = true
-              await cdpCall(pages[0].webSocketDebuggerUrl, "Page.navigate", { url: signIn }).catch(() => null)
-            }
-          }
-        }
+        } else idleAt = 0
       } catch {}
       await new Promise((r) => setTimeout(r, 750))
     }
     if (!(await cdpAnswers(port))) throw new Error("登录窗口已关闭，请重新点击登录")
-    if (background) throw new Error("Vetra 静默续期未完成，请选择网页登录完成密码或验证码验证")
     throw new Error("登录等待超时，浏览器窗口已保留。请在原窗口完成登录后重试")
   }
 
-  return { waitForToken, close, cookies: () => browserCookies(port) }
-}
-
-const renewing = new Map()
-
-// A successful renewal leaves the hidden browser running: that process is the
-// session keeper. A failed one frees the profile so a manual sign-in can use it.
-async function renewInBrowser(base, previousToken) {
-  const session = await openBrowserLogin(base, previousToken, { background: true })
-  try {
-    return await session.waitForToken(KEEPER_TIMEOUT)
-  } catch (error) {
-    await session.close(true)
-    throw error
-  }
+  return { waitForToken, close }
 }
 
 function successOf(creds) {
@@ -998,35 +785,6 @@ function successOf(creds) {
     expires: creds.exp ? creds.exp * 1000 : 0,
     accountId: creds.itcode || "Vetra",
   }
-}
-
-// Share renewal results across model, usage and request callbacks. The host
-// may keep returning the old token until its own refresh callback persists it.
-async function renewCredentials(base = DEFAULT_BASE, previousToken = "") {
-  if (!previousToken) {
-    throw Object.assign(new Error("未找到 Vetra 登录凭证，请先手动登录"), { signIn: "expired" })
-  }
-  const scope = renewalScope(base)
-  const cached = renewedCredentials.get(scope)
-  if (cached?.previousTokens.has(previousToken) && !parseToken(cached.creds.token).expired) return cached.creds
-  if (renewing.has(scope)) return renewing.get(scope)
-  const pending = (async () => {
-    try {
-      const creds = await renewInBrowser(base, previousToken)
-      const previousTokens = new Set(cached?.creds.token === previousToken ? cached.previousTokens : [])
-      previousTokens.add(previousToken)
-      renewedCredentials.set(scope, { previousTokens, creds })
-      return creds
-    } catch (error) {
-      // A session that cannot renew is dead. Report it as expired so the host
-      // drops the account and offers sign-in again instead of keeping a token
-      // that no longer works and no button that replaces it.
-      error.signIn = "expired"
-      throw error
-    }
-  })().finally(() => { renewing.delete(scope) })
-  renewing.set(scope, pending)
-  return pending
 }
 
 // ---- prompt & tool call bridging -----------------------------------------
@@ -1729,7 +1487,6 @@ async function handleAnthropicMessages(payload, creds, opts) {
 export async function VetraAuthPlugin(_input = {}, options = {}) {
   const base = (options?.base || DEFAULT_BASE).replace(/\/+$/, "")
   const keepSystem = options?.keepSystem === true || process.env.KEEP_SYSTEM === "1"
-  keepSessionWarm(base)
 
   return {
     "chat.headers": async (input, output) => {
@@ -1766,36 +1523,25 @@ export async function VetraAuthPlugin(_input = {}, options = {}) {
 
     auth: {
       provider: ID,
-      // The session JWT returned after ADFS sign-in has no refresh-token grant.
-      // Renew silently through the persisted profile. Password or MFA prompts
-      // require explicit sign-in instead of interrupting background polling.
-      refreshLead: 60 * 60_000,
-      refresh: async (auth) => {
-        const creds = await renewCredentials(base, auth?.access)
-        return { access: creds.token, expires: creds.exp ? creds.exp * 1000 : 0, accountId: creds.itcode || "Vetra" }
-      },
+      // The session token this website hands out has no refresh grant, and the
+      // browser session that could mint another one goes away with the sign-in
+      // window. With no refresh hook magpie renews nothing by itself; an expired
+      // token is reported and the account is signed in again.
       methods: [
         {
           type: "oauth",
           label: "网页登录",
           authorize: async () => {
-            // Let an owned headless session flush and exit before opening UI.
-            await renewing.get(renewalScope(base))?.catch(() => null)
             const session = await openBrowserLogin(base)
             return {
               url: "",
-              instructions: "在弹出的网页中完成登录即可绑定。插件会保留一个隐藏的登录会话，临近到期时自动续期；需要重新输入密码或验证码时，请再次选择网页登录。",
+              instructions: "在弹出的网页中完成登录即可绑定。登录会话只在这个窗口里有，关掉后不会再自动续期；到期后重新选择网页登录即可。",
               method: "auto",
               opened: true,
               callback: async () => {
                 try {
                   const creds = await session.waitForToken()
-                  // The ADFS cookie lives only in this browser's memory. Hand
-                  // it to a hidden browser before closing the window, so the
-                  // next renewal can finish without a password.
-                  const cookies = await session.cookies().catch(() => [])
                   await session.close()
-                  if (cookies.length) await startKeeper(base, cookies)
                   return successOf(creds)
                 } catch (e) {
                   return { type: "failed", error: String(e?.message ?? e) }
@@ -1813,17 +1559,11 @@ export async function VetraAuthPlugin(_input = {}, options = {}) {
         }
         let creds
         try {
-          creds = resolveCredentials(auth, base)
+          creds = resolveCredentials(auth)
         } catch (e) {
           return { error: String(e?.message ?? e), windows: [], signIn: "expired" }
         }
-        if (creds.expired) {
-          try {
-            creds = await renewCredentials(base, creds.token)
-          } catch (e) {
-            return { error: String(e?.message ?? e), windows: [], signIn: e?.signIn ?? "expired" }
-          }
-        }
+        if (creds.expired) return { error: SIGN_IN_AGAIN, windows: [], signIn: "expired" }
         const windows = []
         if (creds.exp > 0) {
           const totalSec = 24 * 3600
@@ -1878,15 +1618,14 @@ export async function VetraAuthPlugin(_input = {}, options = {}) {
 
             let creds
             try {
-              creds = resolveCredentials(await getAuth(), base)
-              // A token this close to its end is renewed before it can fail
-              // mid-answer; magpie renews too, this covers a direct fetch.
-              if (creds.expired || (creds.exp > 0 && creds.exp - Date.now() / 1000 < 120)) {
-                // a renewal that fails while the token still works is not fatal
-                try { creds = await renewCredentials(base, creds.token) } catch (e) { if (creds.expired) throw e }
-              }
+              creds = resolveCredentials(await getAuth())
             } catch (e) {
-              return jsonResponse(401, { error: { type: "authentication_error", message: String(e?.message ?? e) } }, e?.signIn ?? "expired")
+              return jsonResponse(401, { error: { type: "authentication_error", message: String(e?.message ?? e) } }, "expired")
+            }
+            // Nothing renews this token: it is either still good, or the
+            // account is signed in again.
+            if (creds.expired) {
+              return jsonResponse(401, { error: { type: "authentication_error", message: SIGN_IN_AGAIN } }, "expired")
             }
 
             try {
@@ -1906,14 +1645,15 @@ export async function VetraAuthPlugin(_input = {}, options = {}) {
               try {
                 return await route(payload, creds, opts)
               } catch (e) {
-                // the upstream turned the token away: renew once and try again
+                // the upstream turned the token away and there is no refresh
+                // grant to try: the account is marked for sign-in again
                 if (![401, 403].includes(Number(e?.status))) throw e
-                creds = await renewCredentials(base, creds.token).catch((error) => { throw Object.assign(error, { status: 401 }) })
-                return await route(payload, creds, opts)
+                throw Object.assign(new Error(SIGN_IN_AGAIN), { status: 401, signIn: "expired" })
               }
             } catch (e) {
               const status = Number.isInteger(e?.status) ? e.status : 502
-              return jsonResponse(status, { error: { type: "upstream_error", message: String(e?.message ?? e) } }, e?.signIn ?? (status === 401 ? "expired" : "kept"))
+              const type = e?.signIn === "expired" ? "authentication_error" : "upstream_error"
+              return jsonResponse(status, { error: { type, message: String(e?.message ?? e) } }, e?.signIn ?? (status === 401 ? "expired" : "kept"))
             }
           },
         }
@@ -1935,13 +1675,9 @@ export const _internal = {
   loginUrl,
   formsUrl,
   isSignInPage,
-  warmKeeper,
-  startKeeper,
   parseToken,
   resolveCredentials,
   openBrowserLogin,
-  renewInBrowser,
-  renewCredentials,
   extractSystemContext,
   flattenMessages,
   toolSpec,

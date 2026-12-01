@@ -1,8 +1,8 @@
-// auth.test.mjs — browser sign-in, session keeping and the model catalog.
+// auth.test.mjs — browser sign-in, the expired-token path and the model catalog.
 import assert from "node:assert/strict"
 import childProcess from "node:child_process"
 import { EventEmitter } from "node:events"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { syncBuiltinESMExports } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -22,9 +22,9 @@ function tokenFor(exp, itcode = "fixture") {
 }
 
 // The fixture models one Chromium process: pages with their own localStorage,
-// a cookie jar, and the CDP questions the plugin asks. spawn() starts a new
-// process; an existing marker makes the plugin reuse it instead.
-function fixture(t, { token = null, cookies = [], live = false, mode = "headless", pageUrl = APP, readyAt = 0, stopsAt = null, catalog = null, step = null, launcherExited = false } = {}) {
+// and the CDP questions the plugin asks. spawn() starts a new process; an
+// existing marker makes the plugin reuse it instead.
+function fixture(t, { token = null, live = false, mode = "visible", pageUrl = APP, readyAt = 0, catalog = null } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "vetra-auth-test-"))
   const profile = join(directory, "browser-profile")
   const marker = join(profile, "cdp-port")
@@ -34,22 +34,15 @@ function fixture(t, { token = null, cookies = [], live = false, mode = "headless
   const state = {
     now: EPOCH * 1000,
     readyAt,
-    stopsAt,
     token,
-    cookies: [...cookies],
-    pages: [],
+    pages: [{ id: "page", url: pageUrl, token }],
     calls: [],
     children: [],
     signals: [],
-    step,
     catalog,
   }
-  state.pages = [{ id: "page", url: pageUrl, token }]
   state.setToken = (value, url = APP) => {
     state.token = value
-    state.pages = [{ id: "page", url, token: value }]
-  }
-  state.setPage = (url, value = null) => {
     state.pages = [{ id: "page", url, token: value }]
   }
   if (live) {
@@ -64,25 +57,22 @@ function fixture(t, { token = null, cookies = [], live = false, mode = "headless
   })
   t.mock.method(childProcess, "spawn", (command, args) => {
     state.readyAt = readyAt
-    state.stopsAt = null
     const child = Object.assign(new EventEmitter(), {
       pid: 4000 + state.children.length,
-      exitCode: launcherExited ? 0 : null,
+      exitCode: null,
       signalCode: null,
       unref() {},
       kill(signal) { state.signals.push(signal); this.exitCode = 0; this.emit("exit", 0); return true },
     })
     state.children.push({ command, args, child })
-    const url = args.at(-1)
-    state.pages = [{ id: "page", url, token: state.token }]
-    state.step?.(url, state.pages[0], state)
+    state.pages = [{ id: "page", url: args.at(-1), token: state.token }]
     return child
   })
   syncBuiltinESMExports()
   t.mock.method(globalThis, "fetch", async (input) => {
     const url = String(input)
     if (url.endsWith("/json/version")) {
-      const alive = state.now >= state.readyAt && (state.stopsAt === null || state.now < state.stopsAt)
+      const alive = state.now >= state.readyAt
       return alive ? Response.json({ webSocketDebuggerUrl: "ws://browser.test/browser" }) : Response.json({}, { status: 503 })
     }
     if (url.endsWith("/json/list")) {
@@ -108,27 +98,12 @@ function fixture(t, { token = null, cookies = [], live = false, mode = "headless
         else if (expression === "location.href") result = { result: { value: page ? page.url : "" } }
         else if (expression.includes("availWidth")) result = { result: { value: "[1440,900]" } }
       } else if (message.method === "Page.navigate") {
-        if (page) {
-          page.url = message.params.url
-          state.step?.(page.url, page, state)
-        }
+        if (page) page.url = message.params.url
       } else if (message.method === "Browser.getWindowForTarget") {
         result = { windowId: 1, bounds: { left: 0, top: 0, width: 1000, height: 800, windowState: "normal" } }
       } else if (message.method === "Browser.close") {
         state.readyAt = Infinity
         for (const { child } of state.children) { child.exitCode = 0; child.emit("exit", 0) }
-      } else if (message.method === "Storage.getCookies") {
-        result = { cookies: state.cookies }
-      } else if (message.method === "Storage.setCookies") {
-        state.cookies = message.params.cookies
-      } else if (message.method === "Target.createTarget") {
-        const targetId = "tab-" + state.pages.length
-        const page = { id: targetId, url: message.params.url, token: null }
-        state.pages.push(page)
-        state.step?.(page.url, page, state)
-        result = { targetId }
-      } else if (message.method === "Target.closeTarget") {
-        state.pages = state.pages.filter((entry) => entry.id !== message.params.targetId)
       }
       queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ id: message.id, result }) }))
     }
@@ -159,10 +134,9 @@ test("the sign-in entry is the website's own SSO route and returns to the app ro
   assert.equal(_internal.isSignInPage(APP), false)
 })
 
-test("an explicit sign-in opens the SSO entry, then hands its cookies to a hidden keeper", async (t) => {
-  const oldToken = tokenFor(60)
+test("an explicit sign-in opens the SSO entry in its own window and closes it once the token is there", async (t) => {
   const newToken = tokenFor(7200)
-  const fixtureState = fixture(t, { token: null, cookies: [{ name: "MSISAuth", domain: "stscn.lenovo.com", path: "/" }] })
+  const fixtureState = fixture(t, { token: null })
   const { state } = fixtureState
   const plugin = await VetraAuthPlugin({}, { base: BASE })
   const login = await plugin.auth.methods[0].authorize()
@@ -175,32 +149,19 @@ test("an explicit sign-in opens the SSO entry, then hands its cookies to a hidde
   const result = await login.callback()
   assert.equal(result.type, "success")
   assert.equal(result.access, newToken)
-  assert.equal(state.children.length, 2)
-  assert.ok(state.children[1].args.includes("--headless=new"))
-  assert.equal(state.children[1].args.at(-1), "about:blank")
-  assert.deepEqual(state.cookies.map((cookie) => cookie.name), ["MSISAuth"])
-  assert.ok(state.calls.some((call) => call.method === "Storage.setCookies"))
+  assert.equal(state.children.length, 1, "the sign-in window is the only browser")
+  assert.deepEqual(navigateCalls(state), [], "the SSO entry opened by the launcher is never re-navigated")
   assert.ok(state.calls.some((call) => call.method === "Browser.close"))
-  assert.ok(existsSync(fixtureState.marker))
+  assert.ok(!existsSync(fixtureState.marker), "the closed window leaves no marker behind")
 })
 
-test("the keeper waits for the sign-in window to release the profile, then starts hidden", async (t) => {
-  const cookies = [{ name: "MSISAuth", domain: "stscn.lenovo.com", path: "/" }]
-  const { state } = fixture(t, { live: true, mode: "visible", token: tokenFor(7200), cookies, stopsAt: EPOCH * 1000 + 800 })
-  const started = await _internal.startKeeper(BASE, cookies)
-  assert.equal(started, true)
-  assert.equal(state.children.length, 1, "the visible window is never taken for the keeper")
-  assert.ok(state.children[0].args.includes("--headless=new"))
-  assert.equal(state.children[0].args.at(-1), "about:blank")
-})
-
-test("a keeper that never exposes its debug port is not reported as started", async (t) => {
-  const cookies = [{ name: "MSISAuth", domain: "stscn.lenovo.com", path: "/" }]
-  const { state } = fixture(t, { readyAt: Infinity, cookies })
-  const started = await _internal.startKeeper(BASE, cookies)
-  assert.equal(started, false)
-  assert.ok(state.children.length >= 1)
-  assert.ok(state.children.every(({ args }) => args.includes("--headless=new")), "only hidden launches are tried")
+test("a sign-in window left open is reused instead of started again", async (t) => {
+  const { state } = fixture(t, { live: true, pageUrl: APP, token: tokenFor(7200) })
+  const session = await _internal.openBrowserLogin(BASE)
+  assert.equal(state.children.length, 0, "the open window is reused")
+  assert.ok(state.calls.some((call) => call.method === "Page.bringToFront"))
+  const creds = await session.waitForToken(1000)
+  assert.equal(creds.token, tokenFor(7200))
 })
 
 test("a visible sign-in window keeps its page when the login is not finished", async (t) => {
@@ -208,156 +169,68 @@ test("a visible sign-in window keeps its page when the login is not finished", a
   const session = await _internal.openBrowserLogin(BASE)
   await assert.rejects(session.waitForToken(1000), /窗口已保留/)
   assert.equal(state.children.length, 1)
-  assert.ok(!state.calls.some((call) => call.method === "Browser.close"))
+  assert.ok(!state.calls.some((call) => call.method === "Browser.close"), "an unfinished sign-in is not closed behind the user")
   assert.deepEqual(navigateCalls(state), [], "the SSO entry opened by the launcher is never re-navigated")
 })
 
 test("a deferred integrated-auth page falls back to the ADFS password form", async (t) => {
-  const { state } = fixture(t, { token: null, live: true, mode: "visible", pageUrl: WIA })
+  const { state } = fixture(t, { token: null, live: true, pageUrl: WIA })
   const session = await _internal.openBrowserLogin(BASE)
   await assert.rejects(session.waitForToken(8000), /窗口已保留/)
   assert.deepEqual(navigateCalls(state), [FORMS])
   await session.close()
 })
 
-test("a silent renewal reads the app first, drives the SSO entry and keeps its browser", async (t) => {
-  const oldToken = tokenFor(60)
-  const newToken = tokenFor(7200)
-  const { marker, state } = fixture(t, {
-    token: oldToken,
-    step(url, page) {
-      if (url === SSO) {
-        page.url = APP + "?token=" + newToken
-        page.token = newToken
-      }
-    },
-  })
-  const plugin = await VetraAuthPlugin({}, { base: BASE })
-  const renewed = await plugin.auth.refresh({ type: "oauth", access: oldToken })
-  assert.equal(renewed.access, newToken)
+test("a hidden keep-alive browser from an older release is closed before the sign-in window opens", async (t) => {
+  const { state } = fixture(t, { live: true, mode: "headless", token: tokenFor(7200) })
+  const session = await _internal.openBrowserLogin(BASE)
   assert.equal(state.children.length, 1)
-  assert.ok(state.children[0].args.includes("--headless=new"))
-  assert.equal(state.children[0].args.at(-1), BASE + "/")
-  assert.deepEqual(navigateCalls(state), [SSO], "renewal drives the website's SSO entry")
-  assert.ok(!state.calls.some((call) => call.method === "Browser.close"), "the renewal keeps its session browser")
-  assert.ok(existsSync(marker))
+  assert.ok(state.children[0].args.includes("--new-window"))
+  assert.ok(state.calls.some((call) => call.method === "Browser.close"))
+  await session.close()
 })
 
-test("a still-valid token in the profile ends the renewal without a sign-in", async (t) => {
-  const oldToken = tokenFor(60)
-  const storedToken = tokenFor(7200)
-  const { state } = fixture(t, { token: storedToken })
+test("an expired token is reported for sign-in instead of renewed in the background", async (t) => {
+  const oldToken = tokenFor(5)
+  const { state } = fixture(t, { token: oldToken })
   const plugin = await VetraAuthPlugin({}, { base: BASE })
-  assert.equal((await plugin.auth.refresh({ type: "oauth", access: oldToken })).access, storedToken)
-  assert.equal(state.children[0].args.at(-1), BASE + "/")
-  assert.deepEqual(navigateCalls(state), [])
-})
-
-test("a renewal reuses the hidden keeper from its /login screen instead of dead-ending", async (t) => {
-  const oldToken = tokenFor(60)
-  const newToken = tokenFor(7200)
-  const { state } = fixture(t, {
-    live: true,
-    pageUrl: BASE + "/login",
-    token: null,
-    step(url, page) {
-      if (url === SSO) {
-        page.url = APP + "?token=" + newToken
-        page.token = newToken
-      }
-    },
-  })
-  const plugin = await VetraAuthPlugin({}, { base: BASE })
-  const renewed = await plugin.auth.refresh({ type: "oauth", access: oldToken })
-  assert.equal(renewed.access, newToken)
-  assert.equal(state.children.length, 0, "the live keeper is reused")
-  assert.deepEqual(navigateCalls(state), [SSO])
-  assert.ok(!state.calls.some((call) => call.method === "Browser.close"))
-})
-
-test("a keeper token that already differs from the host token is used without a new sign-in", async (t) => {
-  const oldToken = tokenFor(60)
-  const keeperToken = tokenFor(7200)
-  const { state } = fixture(t, { live: true, pageUrl: APP, token: keeperToken })
-  const plugin = await VetraAuthPlugin({}, { base: BASE })
-  assert.equal((await plugin.auth.refresh({ type: "oauth", access: oldToken })).access, keeperToken)
-  assert.equal(state.children.length, 0)
-  assert.deepEqual(navigateCalls(state), [])
-})
-
-test("a dead session signs the account out so the host offers sign-in again", async (t) => {
-  const oldToken = tokenFor(60)
-  const { state } = fixture(t, { live: true, pageUrl: WIA, token: null })
-  const plugin = await VetraAuthPlugin({}, { base: BASE })
-  await assert.rejects(plugin.auth.refresh({ type: "oauth", access: oldToken }), (error) => error.signIn === "expired")
-  assert.ok(state.calls.some((call) => call.method === "Browser.close"), "the dead keeper frees the profile")
+  assert.equal(plugin.auth.refresh, undefined, "nothing renews a token behind the user's back")
   const usage = await plugin.auth.usage(async () => ({ type: "oauth", access: oldToken }))
   assert.equal(usage.signIn, "expired")
-})
-
-test("a launcher that cannot expose its debug port is reported, not retried forever", async (t) => {
-  const { state } = fixture(t, { readyAt: Infinity })
-  const plugin = await VetraAuthPlugin({}, { base: BASE })
-  await assert.rejects(plugin.auth.refresh({ type: "oauth", access: tokenFor(60) }), /静默续期无法连接/)
-  assert.equal(state.children.length, 1)
-  assert.ok(state.children[0].args.includes("--headless=new"))
-  assert.ok(!state.calls.some((call) => call.method === "Browser.close"))
-})
-
-test("concurrent callbacks share one renewal browser", async (t) => {
-  const oldToken = tokenFor(60)
-  const newToken = tokenFor(7200)
-  const { state } = fixture(t, {
-    token: oldToken,
-    step(url, page) {
-      if (url === SSO) {
-        page.url = APP
-        page.token = newToken
-      }
-    },
-  })
-  const plugin = await VetraAuthPlugin({}, { base: BASE })
-  const auth = { type: "oauth", access: oldToken }
-  const results = await Promise.all([plugin.auth.refresh(auth), plugin.auth.refresh(auth), plugin.auth.usage(async () => auth)])
-  assert.equal(results[0].access, newToken)
-  assert.equal(results[1].access, newToken)
-  assert.equal(results[2].error, undefined)
-  assert.equal(state.children.length, 1)
-})
-
-test("missing credentials never launch a browser", async (t) => {
-  const { state } = fixture(t)
-  const plugin = await VetraAuthPlugin({}, { base: BASE })
-  await assert.rejects(plugin.auth.refresh({}), (error) => error.signIn === "expired")
-  assert.equal((await plugin.auth.usage(async () => ({}))).signIn, "expired")
-  const client = await plugin.auth.loader(async () => ({}))
+  assert.match(usage.error, /重新登录/)
+  const client = await plugin.auth.loader(async () => ({ type: "oauth", access: oldToken }))
   const response = await client.fetch(BASE + "/v1/chat/completions", { method: "POST", body: "{}" })
   assert.equal(response.status, 401)
   assert.equal(response.headers.get("x-magpie-sign-in"), "expired")
-  assert.equal(state.children.length, 0)
+  assert.match((await response.json()).error.message, /重新登录/)
+  assert.equal(state.children.length, 0, "an expired token opens no browser")
 })
 
-test("the hidden keeper renews in a second tab and leaves its own page alone", async (t) => {
-  const oldToken = tokenFor(60)
-  const newToken = tokenFor(7200)
-  const { state } = fixture(t, {
-    live: true,
-    pageUrl: APP,
-    token: oldToken,
-    step(url, page) {
-      if (url === SSO) {
-        page.url = APP
-        page.token = newToken
-      }
-    },
-  })
-  assert.equal(await _internal.warmKeeper(BASE), true)
-  assert.equal(state.pages.length, 1, "the renewal tab is closed again")
-  assert.equal(state.pages[0].url, APP)
-  assert.equal(state.pages[0].token, oldToken, "the keeper's own page is untouched")
-  assert.ok(state.calls.some((call) => call.method === "Target.createTarget"))
-  assert.ok(state.calls.some((call) => call.method === "Target.closeTarget"))
-  assert.equal(state.children.length, 0)
+test("a live token is used as it is, without a browser", async (t) => {
+  const token = tokenFor(7200)
+  const { state } = fixture(t, { token })
+  const plugin = await VetraAuthPlugin({}, { base: BASE })
+  const usage = await plugin.auth.usage(async () => ({ type: "oauth", access: token }))
+  assert.equal(usage.signIn, undefined)
+  assert.equal(usage.user, "fixture")
+  assert.equal(usage.windows.length, 1)
+  const client = await plugin.auth.loader(async () => ({ type: "oauth", access: token }))
+  const listed = await (await client.fetch(BASE + "/v1/models")).json()
+  assert.deepEqual(listed.data.map((model) => model.id).sort(), ["gpt-5-mini", "gpt-5.4", "gpt-5.4-mini", "gpt-5.5"])
+  assert.equal(state.children.length, 0, "listing models needs no browser")
+})
+
+test("a failed catalog keeps the last good list and falls back to the built-in seeds", async (t) => {
+  const catalog = [{ name: "gpt-5.5", model: "gpt-5.5-dev", display_name: "GPT-5.5", supports_thinking: true, supports_reasoning_effort: false }]
+  const { state } = fixture(t, { catalog })
+  const plugin = await VetraAuthPlugin({}, { base: BASE })
+  const provider = { models: { "gpt-5.5": { id: "gpt-5.5" } } }
+  assert.deepEqual(Object.keys(await plugin.provider.models(provider)), ["gpt-5.5"])
+  state.catalog = null
+  assert.deepEqual(Object.keys(await plugin.provider.models(provider)), ["gpt-5.5"], "the cached catalog survives a failed refresh")
+  const empty = await VetraAuthPlugin({}, { base: "https://other.vetra.test/consumer/softwarews" })
+  const seeds = await empty.provider.models({})
+  assert.deepEqual(Object.keys(seeds).sort(), ["gpt-5-mini", "gpt-5.4", "gpt-5.4-mini", "gpt-5.5"])
 })
 
 test("the provider catalog mirrors /api/models, including its reasoning menu", async (t) => {
@@ -376,23 +249,7 @@ test("the provider catalog mirrors /api/models, including its reasoning menu", a
   assert.deepEqual(Object.keys(models["gpt-5.4"].variants), ["minimal", "low", "medium", "high"])
   assert.equal(models["small-model"].reasoning, false)
   assert.equal(models["small-model"].limit.context, 400_000)
-  const client = await plugin.auth.loader(async () => ({ access: tokenFor(7200) }))
-  const listed = await (await client.fetch(BASE + "/v1/models")).json()
-  assert.deepEqual(listed.data.map((model) => model.id), ["gpt-5.5", "gpt-5.4", "small-model"])
   assert.equal(state.children.length, 0, "listing models needs no browser")
-})
-
-test("a failed catalog keeps the last good list and falls back to the built-in seeds", async (t) => {
-  const catalog = [{ name: "gpt-5.5", model: "gpt-5.5-dev", display_name: "GPT-5.5", supports_thinking: true, supports_reasoning_effort: false }]
-  const { state } = fixture(t, { catalog })
-  const plugin = await VetraAuthPlugin({}, { base: BASE })
-  const provider = { models: { "gpt-5.5": { id: "gpt-5.5" } } }
-  assert.deepEqual(Object.keys(await plugin.provider.models(provider)), ["gpt-5.5"])
-  state.catalog = null
-  assert.deepEqual(Object.keys(await plugin.provider.models(provider)), ["gpt-5.5"], "the cached catalog survives a failed refresh")
-  const empty = await VetraAuthPlugin({}, { base: "https://other.vetra.test/consumer/softwarews" })
-  const seeds = await empty.provider.models({})
-  assert.deepEqual(Object.keys(seeds).sort(), ["gpt-5-mini", "gpt-5.4", "gpt-5.4-mini", "gpt-5.5"])
 })
 
 test("model resolution prefers the live catalog and folds unknown effort names", () => {
@@ -406,6 +263,19 @@ test("model resolution prefers the live catalog and folds unknown effort names",
   assert.equal(_internal.effortOf("xhigh"), "high")
   assert.equal(_internal.effortOf("none"), "minimal")
   assert.equal(_internal.effortOf("low"), "low")
+})
+
+test("missing credentials never launch a browser", async (t) => {
+  const { state } = fixture(t)
+  const plugin = await VetraAuthPlugin({}, { base: BASE })
+  const usage = await plugin.auth.usage(async () => ({ type: "oauth", access: tokenFor(0) }))
+  assert.equal(usage.signIn, "expired")
+  assert.match(usage.error, /重新登录/)
+  const client = await plugin.auth.loader(async () => ({}))
+  const response = await client.fetch(BASE + "/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(response.status, 401)
+  assert.equal(response.headers.get("x-magpie-sign-in"), "expired")
+  assert.equal(state.children.length, 0)
 })
 
 test("web sign-in is the only method and refuses API-key credentials", async (t) => {

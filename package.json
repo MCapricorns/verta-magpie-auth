@@ -1,7 +1,7 @@
 {
   "name": "verta-magpie-auth",
-  "version": "5.1.0",
-  "description": "Vetra / NextOra provider plugin for magpie: ADFS browser sign-in, automatic renewal, and OpenAI & Anthropic local tool calls",
+  "version": "6.0.0",
+  "description": "Vetra / NextOra provider plugin for magpie: ADFS browser sign-in, OpenAI & Anthropic local tool calls",
   "type": "module",
   "main": "./index.mjs",
   "exports": {
